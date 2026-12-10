@@ -174,6 +174,7 @@ type FnCloseV2 = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnBusyTimeout = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type FnPrepareV2 = unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut *mut c_void, *mut *const u8) -> i32;
 type FnStep = unsafe extern "C" fn(*mut c_void) -> i32;
+type FnReset = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnFinalize = unsafe extern "C" fn(*mut c_void) -> i32;
 type FnBindInt64 = unsafe extern "C" fn(*mut c_void, i32, i64) -> i32;
 type FnBindText = unsafe extern "C" fn(*mut c_void, i32, *const u8, i32, isize) -> i32;
@@ -188,6 +189,7 @@ struct SqliteApi {
     busy_timeout: FnBusyTimeout,
     prepare_v2: FnPrepareV2,
     step: FnStep,
+    reset: FnReset,
     finalize: FnFinalize,
     bind_int64: FnBindInt64,
     bind_text: FnBindText,
@@ -214,6 +216,7 @@ fn sqlite_api() -> Option<&'static SqliteApi> {
             let prepare_v2: FnPrepareV2 =
                 std::mem::transmute(GetProcAddress(lib, s!("sqlite3_prepare_v2"))?);
             let step: FnStep = std::mem::transmute(GetProcAddress(lib, s!("sqlite3_step"))?);
+            let reset: FnReset = std::mem::transmute(GetProcAddress(lib, s!("sqlite3_reset"))?);
             let finalize: FnFinalize =
                 std::mem::transmute(GetProcAddress(lib, s!("sqlite3_finalize"))?);
             let bind_int64: FnBindInt64 =
@@ -233,6 +236,7 @@ fn sqlite_api() -> Option<&'static SqliteApi> {
                 busy_timeout,
                 prepare_v2,
                 step,
+                reset,
                 finalize,
                 bind_int64,
                 bind_text,
@@ -312,6 +316,10 @@ impl Stmt<'_> {
 
     fn step_row(&self) -> bool {
         unsafe { (self.api.step)(self.raw) == SQLITE_ROW }
+    }
+
+    fn reset(&self) {
+        unsafe { (self.api.reset)(self.raw) };
     }
 
     fn col_i64(&self, col: i32) -> i64 {
@@ -1067,7 +1075,8 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
          FROM orchestration_v2_projection_subagents s \
          LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = s.thread_id \
          LEFT JOIN projection_projects p ON p.project_id = t.project_id \
-         WHERE s.status = 'running' AND t.deleted_at IS NULL",
+         WHERE s.status = 'running' AND t.deleted_at IS NULL \
+         ORDER BY s.updated_at DESC",
     ) {
         while st.step_row() {
             let tid = st.col_str(0);
@@ -1094,15 +1103,23 @@ fn format_turn_item_action(kind: &str, status: &str, payload: &str) -> String {
         }
     }
 
-fn parse_prompt_from_request(request_id: &str, thread_id: &str, root_thread_id: &str, kind: &str, payload: &str) -> PendingPrompt {
-    let is_input = kind.contains("input") || payload.contains("\"questions\"");
+fn parse_prompt_from_request(request_id: &str, thread_id: &str, root_thread_id: &str, kind: &str, q_payload: &str, ti_payload: &str) -> PendingPrompt {
+    let payload = if !ti_payload.is_empty() { ti_payload } else { q_payload };
+    let is_input = kind.contains("input") || payload.contains("\"questions\"") || q_payload.contains("\"questions\"");
     if !is_input {
-        let req_kind = json_object_field(payload, "requestKind").unwrap_or_else(|| kind.to_string());
-        let detail = json_object_field(payload, "prompt")
-            .or_else(|| json_object_field(payload, "command"))
-            .or_else(|| json_object_field(payload, "input"))
-            .or_else(|| json_object_field(payload, "detail"))
-            .or_else(|| json_object_field(payload, "title"))
+        let req_kind = json_object_field(q_payload, "requestKind")
+            .or_else(|| json_object_field(ti_payload, "requestKind"))
+            .unwrap_or_else(|| kind.to_string());
+        let detail = json_object_field(ti_payload, "prompt")
+            .or_else(|| json_object_field(ti_payload, "command"))
+            .or_else(|| json_object_field(ti_payload, "input"))
+            .or_else(|| json_object_field(ti_payload, "detail"))
+            .or_else(|| json_object_field(ti_payload, "title"))
+            .or_else(|| json_object_field(q_payload, "prompt"))
+            .or_else(|| json_object_field(q_payload, "command"))
+            .or_else(|| json_object_field(q_payload, "input"))
+            .or_else(|| json_object_field(q_payload, "detail"))
+            .or_else(|| json_object_field(q_payload, "title"))
             .unwrap_or_default();
         return PendingPrompt {
             request_id: request_id.to_string(),
@@ -1115,26 +1132,50 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, root_thread_id: 
             options: Vec::new(),
         };
     }
-    let q_slice = payload
+    let src = if ti_payload.contains("\"questions\"") { ti_payload } else { q_payload };
+    let q_slice = src
         .find("\"questions\"")
-        .map(|i| &payload[i..])
-        .unwrap_or(payload);
+        .and_then(|i| src[i..].find('{').map(|j| &src[i + j..]))
+        .unwrap_or(src);
     let qid = json_object_field(q_slice, "id").unwrap_or_else(|| "q1".into());
     let header = json_object_field(q_slice, "header").unwrap_or_else(|| "Question".into());
     let question = json_object_field(q_slice, "question")
-        .or_else(|| json_object_field(payload, "prompt"))
+        .or_else(|| json_object_field(src, "prompt"))
+        .or_else(|| json_object_field(q_payload, "prompt"))
         .unwrap_or_else(|| header.clone());
     let mut options = Vec::new();
-    if let Some(oi) = q_slice.find("\"options\"") {
-        let mut rest = &q_slice[oi..];
-        while let Some(li) = rest.find("\"label\":\"") {
-            let sub = &rest[li..];
-            let label = json_object_field(sub, "label").unwrap_or_default();
-            let desc = json_object_field(sub, "description").unwrap_or_default();
-            if !label.is_empty() && options.len() < 5 {
-                options.push(PromptOption { label, description: desc });
+    if let Some(opts_raw) = json_object_field(q_slice, "options") {
+        let ob = opts_raw.as_bytes();
+        let mut oi = 0usize;
+        skip_ws(ob, &mut oi);
+        if ob.get(oi) == Some(&b'[') {
+            oi += 1;
+            while oi < ob.len() && options.len() < 5 {
+                skip_ws(ob, &mut oi);
+                if matches!(ob.get(oi), None | Some(b']')) {
+                    break;
+                }
+                if ob.get(oi) == Some(&b',') {
+                    oi += 1;
+                    continue;
+                }
+                if ob.get(oi) == Some(&b'{') {
+                    let obj_str = &opts_raw[oi..];
+                    let label = json_object_field(obj_str, "label").unwrap_or_default();
+                    let mut desc = json_object_field(obj_str, "description").unwrap_or_default();
+                    if desc == label {
+                        desc.clear();
+                    }
+                    if !label.is_empty() {
+                        options.push(PromptOption { label, description: desc });
+                    }
+                    if skip_json_val(ob, &mut oi).is_none() {
+                        break;
+                    }
+                } else if skip_json_val(ob, &mut oi).is_none() {
+                    break;
+                }
             }
-            rest = &sub[9..];
         }
     }
     PendingPrompt {
@@ -1153,10 +1194,11 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, root_thread_id: 
     let mut pending_requests = 0usize;
     let mut pending_prompts: Vec<PendingPrompt> = Vec::new();
     if let Some(st) = db.prepare(
-        "SELECT q.thread_id, q.kind, COALESCE(t.title, ''), COALESCE(p.title, ''), q.runtime_request_id, COALESCE(q.payload_json, ''), COALESCE(t.payload_json, '') \
+        "SELECT q.thread_id, q.kind, COALESCE(t.title, ''), COALESCE(p.title, ''), q.runtime_request_id, COALESCE(q.payload_json, ''), COALESCE(ti.payload_json, ''), COALESCE(t.payload_json, '') \
          FROM orchestration_v2_projection_runtime_requests q \
          LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = q.thread_id \
          LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+         LEFT JOIN orchestration_v2_projection_turn_items ti ON ti.node_id = q.node_id \
          WHERE q.status = 'pending' AND t.deleted_at IS NULL \
          ORDER BY q.created_at DESC",
     ) {
@@ -1166,8 +1208,9 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, root_thread_id: 
             let title = st.col_str(2);
             let project = st.col_str(3);
             let req_id = st.col_str(4);
-            let payload = st.col_str(5);
-            let thread_payload = st.col_str(6);
+            let q_payload = st.col_str(5);
+            let ti_payload = st.col_str(6);
+            let thread_payload = st.col_str(7);
             if tid.is_empty() {
                 continue;
             }
@@ -1184,7 +1227,7 @@ fn parse_prompt_from_request(request_id: &str, thread_id: &str, root_thread_id: 
             }
             pending_requests += 1;
             if !req_id.is_empty() {
-                pending_prompts.push(parse_prompt_from_request(&req_id, &tid, &display_tid, &kind, &payload));
+                pending_prompts.push(parse_prompt_from_request(&req_id, &tid, &display_tid, &kind, &q_payload, &ti_payload));
             }
             if !display_tid.is_empty() {
                 ensure_thread(&mut threads_map, &mut order, &display_tid, &display_title, &display_project);
